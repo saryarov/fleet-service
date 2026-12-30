@@ -126,7 +126,41 @@ func importDataset(pool *sql.DB) http.HandlerFunc {
 				return
 			}
 		}
+		resp := importResponse{Errors: make([]rowError, 0)}
+		rowNum := 2
+		record, err := reader.Read()
+		if err == io.EOF {
+			WriteError(w, http.StatusBadRequest, "EMPTY_FILE", "файл не содержит данных")
+			return
+		}
 
+		for {
+			resp.Total++
+			status, field, code, procErr := processRow(r.Context(), pool, dataset, record, colIndex)
+			if procErr != nil {
+				WriteError(w, http.StatusInternalServerError, "ERROR SQL", "техническая ошибка БД")
+				return
+			}
+			switch status {
+			case "accepted":
+				resp.Accepted++
+			case "skipped":
+				resp.Skipped++
+			case "rejected":
+				resp.Rejected++
+				resp.Errors = append(resp.Errors, rowError{Row: rowNum, Field: field, Code: code})
+			}
+			rowNum++
+			record, err = reader.Read()
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				resp.Rejected++
+				resp.Errors = append(resp.Errors, rowError{Row: rowNum, Field: nil, Code: "PARSE_ERROR"})
+			}
+		}
+		writeJSON(w, http.StatusOK, resp)
 	}
 }
 
