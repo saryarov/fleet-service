@@ -6,7 +6,12 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 )
+
+var reVehicleID = regexp.MustCompile(`^V-\d+$`)
+var reDriverID = regexp.MustCompile(`^D-\d+$`)
+var reLicenseNum = regexp.MustCompile(`^\d{2} \d{2} \d{6}$`)
 
 func strPtr(s string) *string {
 	return &s
@@ -37,12 +42,14 @@ func processRow(ctx context.Context, pool *sql.DB, dataset string, records []str
 	switch dataset {
 	case "vehicles":
 		return importVehicle(ctx, pool, records, colIndex)
+	case "drivers":
+		return importDriver(ctx, pool, records, colIndex)
+	case "fuel_norms":
+		return importFuelNorm(ctx, pool, records, colIndex)
 	default:
 		return "accepted", nil, "", nil
 	}
 }
-
-var reVehicleID = regexp.MustCompile(`^V-\d+$`)
 
 func importVehicle(ctx context.Context, pool *sql.DB, records []string, colIndex map[string]int) (string, *string, string, error) {
 	vehicleID := getCol(records, colIndex, "vehicle_id")
@@ -154,6 +161,122 @@ func importVehicle(ctx context.Context, pool *sql.DB, records []string, colIndex
 	_, err = pool.ExecContext(ctx, insertSql, vehicleID, plate, getCol(records, colIndex, "brand"), getCol(records, colIndex, "model"), vType, year, fuelType, baseConsumption, odometerKm, lastServiceOdometer, serviceIntervalKm, licCat, status)
 	if err != nil {
 		return "", nil, "", err
+	}
+	return "accepted", nil, "", nil
+}
+
+func importDriver(ctx context.Context, pool *sql.DB, records []string, colIndex map[string]int) (string, *string, string, error) {
+	driverID := getCol(records, colIndex, "driver_id")
+	if driverID != "" {
+		exists, err := existsInDB(ctx, pool, "SELECT EXISTS(SELECT 1 FROM drivers WHERE driver_id = $1)", driverID)
+		if err != nil {
+			return "", nil, "", err
+		}
+		if exists {
+			return "skipped", nil, "", nil
+		}
+	}
+	required := []string{
+		"driver_id", "full_name", "license_number", "license_categories", "license_valid_until", "hired_at", "status",
+	}
+	for _, col := range required {
+		if getCol(records, colIndex, col) == "" {
+			return reject(col, "REQUIRED_FIELD_MISSING")
+		}
+	}
+	if !reDriverID.MatchString(driverID) {
+		return reject("driver_id", "INVALID_FORMAT")
+	}
+	licenseNum := getCol(records, colIndex, "license_number")
+	if !reLicenseNum.MatchString(licenseNum) {
+		return reject("license_number", "INVALID_FORMAT")
+	}
+	validUntil, err := time.Parse("2006-01-02", getCol(records, colIndex, "license_valid_until"))
+	if err != nil {
+		return reject("license_valid_until", "INVALID_FORMAT")
+	}
+	hiredAt, err := time.Parse("2006-01-02", getCol(records, colIndex, "hired_at"))
+	if err != nil {
+		return reject("hired_at", "INVALID_FORMAT")
+	}
+
+	licCat := getCol(records, colIndex, "license_categories")
+	cat := strings.Split(licCat, ";")
+	for _, c := range cat {
+		c = strings.TrimSpace(c)
+		switch c {
+		case "B", "C", "D":
+		default:
+			return reject("license_categories", "INVALID_VALUE")
+		}
+	}
+
+	status := getCol(records, colIndex, "status")
+	switch status {
+	case "active", "dismissed":
+	default:
+		return reject("status", "INVALID_VALUE")
+	}
+
+	exists, err := existsInDB(ctx, pool, "SELECT EXISTS(SELECT 1 FROM drivers WHERE license_number = $1)", licenseNum)
+	if err != nil {
+		return "", nil, "", err
+	}
+	if exists {
+		return reject("license_number", "UNIQUE_VIOLATION")
+	}
+	insertSql := `INSERT INTO drivers (
+    driver_id, full_name, license_number, license_categories, license_valid_until, hired_at, status
+) VALUES ($1, $2, $3, $4, $5, $6, $7)
+`
+	_, err = pool.ExecContext(ctx, insertSql, driverID, getCol(records, colIndex, "full_name"), licenseNum, licCat, validUntil, hiredAt, status)
+	if err != nil {
+		return "", nil, "", err
+	}
+	return "accepted", nil, "", nil
+}
+
+func importFuelNorm(ctx context.Context, pool *sql.DB, records []string, colIndex map[string]int) (string, *string, string, error) {
+	required := []string{
+		"fuel_type", "season", "coefficient",
+	}
+	for _, col := range required {
+		if getCol(records, colIndex, col) == "" {
+			return reject(col, "REQUIRED_FIELD_MISSING")
+		}
+	}
+	coefficient, err := strconv.ParseFloat(getCol(records, colIndex, "coefficient"), 64)
+	if err != nil {
+		return reject("coefficient", "INVALID_FORMAT")
+	}
+	fuelType := getCol(records, colIndex, "fuel_type")
+	switch fuelType {
+	case "petrol", "diesel", "gas":
+	default:
+		return reject("fuel_type", "INVALID_VALUE")
+	}
+	season := getCol(records, colIndex, "season")
+	switch season {
+	case "winter", "summer":
+	default:
+		return reject("season", "INVALID_VALUE")
+	}
+	if coefficient <= 0 || coefficient > 2.0 {
+		return reject("coefficient", "INVALID_VALUE")
+	}
+	insertSql := `INSERT INTO fuel_norms (fuel_type, season, coefficient)
+	VALUES ($1, $2, $3)
+	ON CONFLICT (fuel_type, season) DO NOTHING`
+	res, err := pool.ExecContext(ctx, insertSql, fuelType, season, coefficient)
+	if err != nil {
+		return "", nil, "", err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return "", nil, "", err
+	}
+	if affected == 0 {
+		return "skipped", nil, "", nil
 	}
 	return "accepted", nil, "", nil
 }
