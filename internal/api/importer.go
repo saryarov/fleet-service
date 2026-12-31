@@ -12,6 +12,7 @@ import (
 var reVehicleID = regexp.MustCompile(`^V-\d+$`)
 var reDriverID = regexp.MustCompile(`^D-\d+$`)
 var reLicenseNum = regexp.MustCompile(`^\d{2} \d{2} \d{6}$`)
+var reWaybillID = regexp.MustCompile(`^WB-\d+$`)
 
 func strPtr(s string) *string {
 	return &s
@@ -46,6 +47,8 @@ func processRow(ctx context.Context, pool *sql.DB, dataset string, records []str
 		return importDriver(ctx, pool, records, colIndex)
 	case "fuel_norms":
 		return importFuelNorm(ctx, pool, records, colIndex)
+	case "waybills":
+		return importWaybill(ctx, pool, records, colIndex)
 	default:
 		return "accepted", nil, "", nil
 	}
@@ -279,4 +282,42 @@ func importFuelNorm(ctx context.Context, pool *sql.DB, records []string, colInde
 		return "skipped", nil, "", nil
 	}
 	return "accepted", nil, "", nil
+}
+
+func importWaybill(ctx context.Context, pool *sql.DB, records []string, colIndex map[string]int) (string, *string, string, error) {
+	waybillID := getCol(records, colIndex, "waybill_id")
+	if waybillID != "" {
+		exists, err := existsInDB(ctx, pool, "SELECT EXISTS(SELECT 1 FROM waybills WHERE waybill_id = $1)", waybillID)
+		if exists {
+			return "skipped", nil, "", nil
+		}
+	}
+	required := []string{
+		"waybill_id", "vehicle_id", "departure_at", "return_at", "odometer_start", "odometer_end",
+	}
+	for _, col := range required {
+		if getCol(records, colIndex, col) == "" {
+			return reject(col, "REQUIRED_FIELD_MISSING")
+		}
+	}
+
+	if !reWaybillID.MatchString(waybillID) {
+		reject("waybill_id", "INVALID_FORMAT")
+	}
+	departureAt, err := time.Parse("2006-01-02T15:04:05", getCol(records, colIndex, "departure_at"))
+	if err != nil {
+		return reject("departure_at", "INVALID_FORMAT")
+	}
+	departureEnd, err := time.Parse("2006-01-02T15:04:05", getCol(records, colIndex, "departure_end"))
+	if err != nil {
+		return reject("departure_end", "INVALID_FORMAT")
+	}
+	odometerStart, err := strconv.Atoi(getCol(records, colIndex, "odometer_start"))
+	if err != nil {
+		return reject("odometer_start", "INVALID_FORMAT")
+	}
+	odometerEnd, err := strconv.Atoi(getCol(records, colIndex, "odometer_end"))
+	if err != nil {
+		return reject("odometer_end", "INVALID_FORMAT")
+	}
 }
