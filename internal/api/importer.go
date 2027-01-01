@@ -288,12 +288,15 @@ func importWaybill(ctx context.Context, pool *sql.DB, records []string, colIndex
 	waybillID := getCol(records, colIndex, "waybill_id")
 	if waybillID != "" {
 		exists, err := existsInDB(ctx, pool, "SELECT EXISTS(SELECT 1 FROM waybills WHERE waybill_id = $1)", waybillID)
+		if err != nil {
+			return "", nil, "", err
+		}
 		if exists {
 			return "skipped", nil, "", nil
 		}
 	}
 	required := []string{
-		"waybill_id", "vehicle_id", "departure_at", "return_at", "odometer_start", "odometer_end",
+		"waybill_id", "vehicle_id", "driver_id", "departure_at", "return_at", "odometer_start", "odometer_end",
 	}
 	for _, col := range required {
 		if getCol(records, colIndex, col) == "" {
@@ -302,15 +305,15 @@ func importWaybill(ctx context.Context, pool *sql.DB, records []string, colIndex
 	}
 
 	if !reWaybillID.MatchString(waybillID) {
-		reject("waybill_id", "INVALID_FORMAT")
+		return reject("waybill_id", "INVALID_FORMAT")
 	}
 	departureAt, err := time.Parse("2006-01-02T15:04:05", getCol(records, colIndex, "departure_at"))
 	if err != nil {
 		return reject("departure_at", "INVALID_FORMAT")
 	}
-	departureEnd, err := time.Parse("2006-01-02T15:04:05", getCol(records, colIndex, "departure_end"))
+	returnAt, err := time.Parse("2006-01-02T15:04:05", getCol(records, colIndex, "return_at"))
 	if err != nil {
-		return reject("departure_end", "INVALID_FORMAT")
+		return reject("return_at", "INVALID_FORMAT")
 	}
 	odometerStart, err := strconv.Atoi(getCol(records, colIndex, "odometer_start"))
 	if err != nil {
@@ -320,4 +323,45 @@ func importWaybill(ctx context.Context, pool *sql.DB, records []string, colIndex
 	if err != nil {
 		return reject("odometer_end", "INVALID_FORMAT")
 	}
+	if odometerStart < 0 {
+		return reject("odometer_start", "INVALID_VALUE")
+	}
+	if odometerEnd < 0 || odometerEnd > 2000000 {
+		return reject("odometer_end", "INVALID_VALUE")
+	}
+	if odometerEnd < odometerStart {
+		return reject("odometer_end", "CROSS_FIELD_VIOLATION")
+	}
+	if returnAt.Before(departureAt) {
+		return reject("return_at", "CROSS_FIELD_VIOLATION")
+	}
+	vehicleID := getCol(records, colIndex, "vehicle_id")
+	exists, err := existsInDB(ctx, pool, "SELECT EXISTS(SELECT 1 FROM vehicles WHERE vehicle_id = $1)", vehicleID)
+	if err != nil {
+		return "", nil, "", err
+	}
+	if !exists {
+		return reject("vehicle_id", "REFERENCE_NOT_FOUND")
+	}
+
+	driverID := getCol(records, colIndex, "driver_id")
+	exists, err = existsInDB(ctx, pool, "SELECT EXISTS(SELECT 1 FROM drivers WHERE driver_id = $1)", vehicleID)
+	if err != nil {
+		return "", nil, "", err
+	}
+	if !exists {
+		return reject("driver_id", "REFERENCE_NOT_FOUND")
+	}
+	routeStr := getCol(records, colIndex, "route_description")
+	var route sql.NullString
+	if routeStr != "" {
+		route = sql.NullString{String: routeStr, Valid: true}
+	}
+	sqlInsert := `INSERT INTO waybills (waybill_id, vehicle_id, driver_id, departure_at, return_at, odometer_start, odometer_end, route) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`
+
+	_, err = pool.ExecContext(ctx, sqlInsert, waybillID, vehicleID, driverID, departureAt, returnAt, odometerStart, odometerEnd, route)
+	if err != nil {
+		return "", nil, "", err
+	}
+	return "accepted", nil, "", nil
 }
